@@ -1,4 +1,5 @@
 import numpy as np
+import time
 from tqdm import tqdm
 from src.environment.minesweeper_env import MinesweeperGame, BANDERA, OCULTO
 from src.solvers.single_point import SinglePointSolver
@@ -24,7 +25,7 @@ def generar_dataset(num_games=5000, window_size=5, output_path="data/name.npz"):
     y_labels = []
 
     for i in range(num_games):
-        game = MinesweeperGame(difficulty="BEGINNER")
+        game = MinesweeperGame(difficulty="EXPERT")
         solver = CSPSolver(game)
         seen_in_game = set()        # para no repetir juegadas en el dataset
 
@@ -65,7 +66,7 @@ def inspect_dataset(path="data/name.npz"):
     print(f"Proporción de minas en la frontera: {np.mean(y):.2%}\n")
 
     # primera ventana de ejemplo reconstruida en 5x5
-    idx = 0
+    idx = 10
     print(f"=== Ejemplo de Muestra #{idx} ===")
     print("Ventana 5x5 que recibe la Red (X):")
     print(X[idx].reshape(5, 5).astype(int))
@@ -73,15 +74,16 @@ def inspect_dataset(path="data/name.npz"):
 
 
 if __name__ == "__main__":
-    print("Rendimiento de los algoritmos estáticos:")
+    start_time = time.time()
+    # print("Rendimiento de los algoritmos estáticos:")
     
     # test_solver(SinglePointSolver, num_games=1000)
     # test_solver(CSPSolver, num_games=1000)
 
-    # generar_dataset(num_games=5000, window_size=3, output_path="data/dataset_3x3(5000).npz")
-    # generar_dataset(num_games=5000, window_size=5, output_path="data/dataset_5x5(5000).npz")
-    # generar_dataset(num_games=5000, window_size=7, output_path="data/dataset_7x7(5000).npz")
+    # generar_dataset(num_games=1000, window_size=3, output_path="data/dataset_3x3(E-5000).npz")
+    # generar_dataset(num_games=1000, window_size=5, output_path="data/dataset_5x5(E-5000).npz")
+    # generar_dataset(num_games=1000, window_size=7, output_path="data/dataset_7x7(E-5000).npz")
 
-
-    # inspect_dataset(path="data/dataset_5x5(5000).npz")
+    print(f"\nTiempo total: {(time.time() - start_time)/60:.2f} min")
+    inspect_dataset(path="data/dataset_5x5(MASTER).npz")
 

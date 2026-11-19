@@ -5,6 +5,8 @@ import numpy as np
 from deap import base, creator, tools
 from src.environment.minesweeper_env import MinesweeperGame, OCULTO, LIMITE
 from src.agents.mlp_backprop import MLPBackpropAgent
+from src.environment.minesweeper_env import OCULTO
+from src.solvers.csp_solver import CSPSolver 
 
 # NIVEL GLOBAL (Obligatorio usar 'weights=(1.0,)' en inglés para DEAP
 # y dejarlo afuera de las clases para que multiprocessing funcione en Windows)
@@ -66,11 +68,11 @@ class MLPEvolutionaryAgent(MLPBackpropAgent):
 # FUNCION DE FITNESS --> Premia decisiones
 def evaluar_fitness_individual(args):
     """
-    Evalua la capacidad de la toma de decisiones de la red neuronal:
-        Ignora la suerte del tamaño de la cascada inicial y premia cada clic
-        sobrevivido en la frontera + el porcentaje del tablero completado + victoria.
+    Evalúa la capacidad de toma de decisiones de la red neuronal.
+    Incorpora al Juez Lógico (CSP) únicamente en el momento de la muerte
+    para diferenciar ignorancia de mala suerte, optimizando el rendimiento.
     """
-    individual_weights, hidden_layers, window_size, difficulty, seeds, symmetry_mode = args
+    individual_weights, hidden_layers, window_size, games_config, symmetry_mode = args
     agent = MLPEvolutionaryAgent(
         hidden_layers=hidden_layers,
         window_size=window_size,
@@ -79,41 +81,63 @@ def evaluar_fitness_individual(args):
     agent.symmetry_mode = symmetry_mode
 
     total_score = 0
-    for seed in seeds:
+    for seed, diff in games_config:
         np.random.seed(seed)
-        game = MinesweeperGame(difficulty=difficulty, safe_first_neighborhood=True)
+        game = MinesweeperGame(difficulty=diff, safe_first_neighborhood=True)
         total_seguras = (game.rows * game.cols) - game.num_mines
+
+        fatal_r, fatal_c = -1, -1
 
         while not game.game_over:
             r, c = agent.choose_move(game)
             game.play_move(r, c)
+            
+            # Si esta jugada detonó una mina, guardamos la coordenada exacta
+            if game.game_over and not game.won:
+                fatal_r, fatal_c = r, c
 
-        # restamos 1 porque el 1er clic en el centro es siempre seguro
-        # Si murio en el clic 2, sobrevivio 0 decisiones propias en la frontera
         decisions_survived = max(0, (game.current_move_index - 1) if not game.won else game.current_move_index)
+        progreso_ratio = (total_seguras - game.moves_left) / total_seguras
 
-        celdas_acertadas = total_seguras - game.moves_left
-        progreso_ratio = celdas_acertadas / total_seguras
+        # 1. EL MOTOR PRINCIPAL: Trabajo duro (crecimiento constante)
+        score = float(decisions_survived) * 10.0  
 
-        # FITNESS ENFOCADO EN DECISIONES
-        # Cada clic seguro que acerto en la frontera vale 10 puntos
-        score = float(decisions_survived) * 10
-        # Bono continuo por porcentaje del tablero despejado
-        score += 50.0 * (progreso_ratio ** 2)
-        # Bono grande por ganar la partida
+        # 2. PROGRESO: Lineal (no al cuadrado)
+        score += 100.0 * progreso_ratio
+
+        # 3. EVALUACIÓN FINAL Y CASTIGOS
         if game.won:
-            score += 150.0
+            # Bono simbólico por resolver el tablero completo
+            score += 20.0  
+        else:
+            # 4. EL JUEZ LÓGICO (Intervención del Oráculo CSP)
+            # Revertimos la casilla fatal a OCULTO temporalmente para que el 
+            # oráculo vea el tablero EXACTAMENTE como lo vio la red neuronal.
+            game.my_board[fatal_r, fatal_c] = OCULTO
+
+            # Instanciamos el CSP solo para evaluar esta foto estática
+            oraculo = CSPSolver(game)
+            safe_moves = oraculo.solve_step()
+
+            if safe_moves and len(safe_moves) > 0:
+                # Error deductivo evitable: Había casillas seguras y la red eligió mal.
+                # Castigo severo (se queda solo con el 40%)
+                score = score * 0.40 
+            else:
+                # Decisión estocástica: El oráculo tampoco encontró jugadas 100% seguras.
+                # Muerte por azar, castigo estándar (se queda con el 80%)
+                score = score * 0.80
 
         total_score += score
 
-    return (total_score / len(seeds),)
+    return (total_score / len(games_config),)
 
 
 class EvolutionaryTrainer:
     """Entrenador Neuroevolutivo basado en DEAP optimizado para convergencia en MLP."""
     def __init__(self, hidden_layers=(16, 8), window_size=5, difficulty="BEGINNER",
                  pop_size=80, generations=60, games_per_eval=30, symmetry_mode=4,
-                 cx_prob=0.7, mut_prob=0.4, tournsize=4, elite_size=4):
+                 cx_prob=0.7, mut_prob=0.4, tournsize=4, elite_size=4, seed_replace_ratio=0.20):
         self.hidden_layers = hidden_layers
         self.window_size = window_size
         self.difficulty = difficulty
@@ -125,6 +149,7 @@ class EvolutionaryTrainer:
         self.mut_prob = mut_prob
         self.tournsize = tournsize
         self.elite_size = elite_size
+        self.seed_replace_ratio = seed_replace_ratio
 
         template = MLPEvolutionaryAgent(hidden_layers=hidden_layers, window_size=window_size)
         self.num_genes = template.total_pesos
@@ -140,30 +165,54 @@ class EvolutionaryTrainer:
         self.toolbox.register("seleccion", tools.selTournament, tournsize=self.tournsize)
 
     def train(self):
+        # 1. Configuración de la Mezcla (80% Beginner, 20% Intermediate)
+        num_beg = int(self.games_per_eval * 0.8)  # Ej: 40
+        num_int = self.games_per_eval - num_beg   # Ej: 10
+        
+        # Cuántos rotan por generación (Ej: 8 y 2)
+        replace_beg = max(1, int(round(num_beg * self.seed_replace_ratio)))
+        replace_int = max(1, int(round(num_int * self.seed_replace_ratio)))
+
         print(f"Iniciando Algoritmo Evolutivo (DEAP) | Ventana {self.window_size}x{self.window_size} | Simetría: {self.symmetry_mode}")
-        print(f"Arquitectura MLP: {self.hidden_layers} -> Cromosoma de {self.num_genes} genes (pesos)")
-        print(f"Población: {self.pop_size} | Generaciones: {self.generations} | Partidas/Eval: {self.games_per_eval}\n")
+        print(f"Mezcla de Tableros: {num_beg} Beginner (rota {replace_beg}) | {num_int} Intermediate (rota {replace_int})")
 
         pop = self.toolbox.poblacion(n=self.pop_size)
         hof = tools.HallOfFame(self.elite_size)
         history = {"max_fitness": [], "avg_fitness": []}
 
-        # Banco fijo de semillas de entrenamiento para que el Fitness nunca mienta entre generaciones
-        train_seeds = [1000 + i for i in range(self.games_per_eval)]
+        # 2. Bancos iniciales de semillas (Gen 1)
+        current_beg_seeds = [1000 + i for i in range(num_beg)]
+        next_beg_id = 1000 + num_beg
+
+        current_int_seeds = [5000 + i for i in range(num_int)]
+        next_int_id = 5000 + num_int
 
         with multiprocessing.Pool() as pool:
             for gen in range(1, self.generations + 1):
-                # Evaluar solo los individuos que no tienen fitness calculado --> ahorra tiempo
-                invalid_ind = [ind for ind in pop if not ind.fitness.valid]
-                tasks = [
-                    (list(ind), self.hidden_layers, self.window_size, self.difficulty, train_seeds, self.symmetry_mode)
-                    for ind in invalid_ind
-                ]
-                if tasks:
-                    fitnesses = pool.map(evaluar_fitness_individual, tasks)
-                    for ind, fit in zip(invalid_ind, fitnesses):
-                        ind.fitness.values = fit
+                
+                # 3. Rotación Deslizante Independiente
+                if gen > 1:
+                    current_beg_seeds = current_beg_seeds[replace_beg:] + [next_beg_id + i for i in range(replace_beg)]
+                    next_beg_id += replace_beg
+                    
+                    current_int_seeds = current_int_seeds[replace_int:] + [next_int_id + i for i in range(replace_int)]
+                    next_int_id += replace_int
 
+                # 4. Empaquetar todo en 'games_config'
+                games_config = [(s, "BEGINNER") for s in current_beg_seeds] + \
+                               [(s, "INTERMEDIATE") for s in current_int_seeds]
+
+                # 5. Evaluar Población (Mandamos games_config en vez de dificultad y semillas)
+                tasks = [
+                    (list(ind), self.hidden_layers, self.window_size, games_config, self.symmetry_mode)
+                    for ind in pop
+                ]
+                fitnesses = pool.map(evaluar_fitness_individual, tasks)
+                
+                for ind, fit in zip(pop, fitnesses):
+                    ind.fitness.values = fit
+
+                hof.clear()
                 hof.update(pop)
 
                 fits = [ind.fitness.values[0] for ind in pop]
@@ -172,9 +221,8 @@ class EvolutionaryTrainer:
                 history["max_fitness"].append(max_f)
                 history["avg_fitness"].append(avg_f)
 
-                print(f"Gen {gen:02d}/{self.generations:02d} | "
-                    f"Fitness Máx: {max_f:6.2f} | Fitness Medio: {avg_f:6.2f} | "
-                    f"Mejor Histórico (HoF): {hof[0].fitness.values[0]:6.2f}")
+                print(f"Gen {gen:02d}/{self.generations:02d} | Fit Máx: {max_f:6.2f} | Fit Medio: {avg_f:6.2f} | "
+                      f"Mejor HoF: {hof[0].fitness.values[0]:6.2f}")
 
                 if gen == self.generations:
                     break
@@ -196,16 +244,33 @@ class EvolutionaryTrainer:
                 elites = [self.toolbox.clone(ind) for ind in hof]
                 pop[:] = descendencia + elites
 
-        best_weights = list(hof[0])
+            # =================================================================
+            # EXAMEN FINAL: Validación cruzada de los ÉLITES (Hall of Fame)
+            # =================================================================
+            print(f"\nValidando los {self.elite_size} mejores élites en 200 partidas ciegas (160 Beg / 40 Int)...")
+            
+            # 160 Beginner nuevas y 40 Intermediate nuevas
+            val_config = [(900_000 + i, "BEGINNER") for i in range(160)] + \
+                         [(950_000 + i, "INTERMEDIATE") for i in range(40)]
+            
+            val_tasks = [
+                (list(ind), self.hidden_layers, self.window_size, val_config, self.symmetry_mode)
+                for ind in hof
+            ]
+            val_scores = pool.map(evaluar_fitness_individual, val_tasks)
+            
+            best_hof_idx = int(np.argmax([s[0] for s in val_scores]))
+            print(f"-> Campeón seleccionado: Élite #{best_hof_idx} con Fitness en Validación = {val_scores[best_hof_idx][0]:.2f}")
+
+        # Guardar el verdadero campeón que superó el examen de validación
+        best_weights = list(hof[best_hof_idx])
         best_agent = MLPEvolutionaryAgent(
             hidden_layers=self.hidden_layers,
             window_size=self.window_size,
             weights_vector=best_weights
         )
-        # Guardar el mejor agente con el mismo modo de simetria con el que entreno
         best_agent.symmetry_mode = self.symmetry_mode
         return best_agent, history
-
     
     @staticmethod
     def load(filepath="models/mlp_evolutionary_5x5.pkl"):
